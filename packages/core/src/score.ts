@@ -1,6 +1,6 @@
 // Scoring a route for beauty, 0–100. One model, used by the API, the web planner and ratings analysis.
 
-import { bearing, distKm, lineLengthKm, paddedBBox, resample, angleDiff, type LatLon } from './geo.ts';
+import { bearing, distKm, lineLengthKm, paddedBBox, resample, angleDiff, NearGrid, maxAbsLat, type LatLon } from './geo.ts';
 import { FEATURE_FAMILY, FEATURE_LABEL, FEATURE_WEIGHTS, type FeatureType, type ScenicFeature } from './features.ts';
 
 export const SCORE_MODEL = {
@@ -93,14 +93,16 @@ export function featuresAlong(line: LatLon[], features: ScenicFeature[], reachKm
   const step = 0.4;
   const pts = resample(line, step);
   const bb = paddedBBox(line, reachKm + 0.5);
+  const grid = new NearGrid(reachKm, maxAbsLat(pts));
+  pts.forEach((p, i) => grid.add(p, i));
   const out: NearFeature[] = [];
   for (const f of features) {
     if (f.lat < bb[0] || f.lat > bb[2] || f.lon < bb[1] || f.lon > bb[3]) continue;
     let best = Infinity, idx = 0;
-    for (let i = 0; i < pts.length; i++) {
+    grid.each(f, (i) => {
       const d = distKm(pts[i], f);
-      if (d < best) { best = d; idx = i; }
-    }
+      if (d < best || (d === best && i < idx)) { best = d; idx = i; }
+    });
     if (best <= reachKm) out.push({ ...f, distKm: best, atKm: idx * step });
   }
   const seen = new Set<string>();

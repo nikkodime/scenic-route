@@ -2,9 +2,9 @@
 // Providers are injected, so the same code runs on the server, in tests with
 // fixtures, and (later) on device.
 
-import { distKm, encodePolyline, paddedBBox, pointInGeometry, resample, type LatLon } from './geo.ts';
+import { cumulativeKm, distKm, encodePolyline, paddedBBox, pointInGeometry, resample, type LatLon } from './geo.ts';
 import { FEATURE_FAMILY, type ScenicFeature } from './features.ts';
-import { candidateWaypointSets, clusterSpots, corridorBBox, detourProbes, type Spot } from './candidates.ts';
+import { candidateWaypointSets, clusterSpots, corridorBBox, detourProbes, scenicSections, type Spot } from './candidates.ts';
 import { bendiness, bestStretch, describe, reliefStats, scoreRoute, SCORE_MODEL, type RouteGeometry, type ScoredRoute, type SegmentSample } from './score.ts';
 import { rankRoutes, retraced } from './rank.ts';
 import { assessConditions, weatherSamplePoints, type HourlyForecast } from './conditions.ts';
@@ -20,6 +20,18 @@ export const MAX_DIRECT_KM = 900;
 
 /** Straight-line km from which a plan is searched in short hops instead of end to end. */
 export const LONG_KM = 150;
+/** From here on, country roads all the way may not fit the time, so also try one scenic section off the fast road. */
+export const SECTION_KM = 60;
+/** Rough extra minutes per straight km when a whole trip avoids the fast roads. */
+const ALL_SCENIC_MIN_PER_KM = 0.9;
+
+/** Km along the line where it comes closest to p. */
+function kmAlong(line: LatLon[], p: LatLon): number {
+  const cum = cumulativeKm(line);
+  let best = Infinity, at = 0;
+  line.forEach((q, i) => { const d = distKm(q, p); if (d < best) { best = d; at = cum[i]; } });
+  return at;
+}
 
 /** The longest straight stretch between consecutive points: what decides how slow a search is. */
 const longestHopKm = (points: LatLon[]) => Math.max(0, ...points.slice(1).map((b, i) => distKm(points[i], b)));
@@ -104,6 +116,31 @@ export interface RouteStep {
 export interface RoutedPath extends RouteGeometry {
   motorwayKmByCountry?: Record<string, number>;
   steps?: RouteStep[];
+  /** The part between two km marks as a route of its own. Routers that can't do it leave it out. */
+  slice?: (fromKm: number, toKm: number) => RoutedPath;
+}
+
+/** Drive one path after the other. Each must start where the one before ends. */
+export function joinPaths(paths: RoutedPath[]): RoutedPath {
+  const sum = (f: (p: RoutedPath) => number | undefined) => paths.reduce((s, p) => s + (f(p) ?? 0), 0);
+  const byCountry: Record<string, number> = {};
+  const line: LatLon[] = [];
+  const steps: RouteStep[] = [];
+  let unpavedAtKm: number | undefined;
+  let before = 0;
+  paths.forEach((p, i) => {
+    for (const [c, km] of Object.entries(p.motorwayKmByCountry ?? {})) byCountry[c] = (byCountry[c] ?? 0) + km;
+    line.push(...(i ? p.line.slice(1) : p.line));
+    // Only the last path really arrives (sign 4).
+    for (const s of p.steps ?? []) if (s.sign !== 4 || i === paths.length - 1) steps.push({ ...s, atKm: Math.round((before + s.atKm) * 100) / 100 });
+    if (unpavedAtKm == null && p.unpavedAtKm != null) unpavedAtKm = before + p.unpavedAtKm;
+    before += p.km;
+  });
+  return {
+    line, km: before, minutes: sum((p) => p.minutes), motorwayKm: sum((p) => p.motorwayKm), unpavedKm: sum((p) => p.unpavedKm),
+    ...(unpavedAtKm != null ? { unpavedAtKm } : {}), tollKm: sum((p) => p.tollKm), ferryKm: sum((p) => p.ferryKm), urbanKm: sum((p) => p.urbanKm),
+    motorwayKmByCountry: byCountry, ...(steps.length ? { steps } : {}),
+  };
 }
 
 export interface RouteOptions {
@@ -311,16 +348,24 @@ export async function planRoutes(req: PlanRequest, p: Providers, opts: PlanOptio
     warnings.push('Scenic places could not be loaded; scores are based on roads and hills only.');
   }
   const loved = applyInterests(features, req.interests);
-  const spots = clusterSpots(loved);
+  // A place inside a ZTL can't be driven to, so it is no use as a place to route through.
+  const spots = clusterSpots(loved).filter((s) => !ztl.some((z) => pointInGeometry(s, z.geometry)));
 
   // 3. Candidates.
-  const jobs: { source: Candidate['source']; points: LatLon[]; stops: Spot[]; opts: RouteOptions; alt?: boolean }[] = [];
-  // Long drives: the cost of a scenic search grows with the square of its length. Searching end to end takes
-  // most of a minute on a small server, so go through scenic places that cut the trip into short hops, two
-  // searches at a time, and try one end-to-end search last.
+  const jobs: { source: Candidate['source']; points: LatLon[]; stops: Spot[]; opts: RouteOptions; alt?: boolean; section?: { fromKm: number; toKm: number } }[] = [];
+  // Long drives: the cost of a scenic search grows with the square of its length, so keep the searches short
+  // and few at a time. Skip routes that avoid the fast roads all the way when they can't fit the time.
   const long = directKm > LONG_KM;
+  const allTheWay = !long || !fastest.slice || directKm * ALL_SCENIC_MIN_PER_KM <= budget * 1.2;
+  if (p.router.supportsScenic && fastest.slice && directKm > SECTION_KM && directKm * ALL_SCENIC_MIN_PER_KM > budget * 0.7) {
+    const keepKm = req.stops.map((s) => kmAlong(fastest.line, s));
+    for (const s of scenicSections(fastest.line, spots, budget, keepKm)) {
+      const strength = Math.min(2, Math.max(...rules.strengths));
+      jobs.push({ source: s.via ? 'via_spots' : 'scenic_model', points: [s.from, ...(s.via ? [s.via] : []), s.to], stops: s.via ? [s.via] : [], opts: { ...base, profile: 'scenic', strength }, section: s });
+    }
+  }
   const strengths = long ? [Math.max(...rules.strengths)] : rules.strengths;
-  if (p.router.supportsScenic) {
+  if (p.router.supportsScenic && allTheWay) {
     for (const strength of strengths) jobs.push({ source: 'scenic_model', points: required, stops: [], opts: { ...base, profile: 'scenic', strength } });
   }
   if (p.router.alternatives && !long) jobs.push({ source: 'alternative', points: required, stops: [], opts: { ...base, profile: p.router.supportsScenic ? 'scenic' : 'fastest', strength: 1 }, alt: true });
@@ -340,7 +385,7 @@ export async function planRoutes(req: PlanRequest, p: Providers, opts: PlanOptio
     legSets.push(sets.length ? sets : detourProbes(required[i - 1], required[i], share));
   }
   const maxVia = Math.max(0, ...legSets.map((s) => s.length));
-  for (let k = 0; k < Math.min(maxVia, long ? 3 : 7); k++) {
+  for (let k = 0; k < (allTheWay ? Math.min(maxVia, long ? 3 : 7) : 0); k++) {
     const points: LatLon[] = [required[0]];
     const stops: Spot[] = [];
     legSets.forEach((sets, i) => {
@@ -358,7 +403,17 @@ export async function planRoutes(req: PlanRequest, p: Providers, opts: PlanOptio
     const left = searchUntil - Date.now();
     if (left <= 0) throw new Error('out of search time');
     if (j.alt) return (await within(p.router.alternatives!(j.points, j.opts), left)).map((path) => ({ source: j.source, path, stops: [] }));
-    return [{ source: j.source, path: await within(p.router.route(j.points, j.opts), left), stops: j.stops }];
+    const search = async (points: LatLon[]) => within(p.router.route(points, j.opts), searchUntil - Date.now());
+    if (!j.section) return [{ source: j.source, path: await search(j.points), stops: j.stops }];
+    const { fromKm, toKm } = j.section;
+    const whole = (middle: RoutedPath) => joinPaths([...(fromKm > 0 ? [fastest.slice!(0, fromKm)] : []), middle, fastest.slice!(toKm, Infinity)]);
+    try {
+      return [{ source: j.source, path: whole(await search(j.points)), stops: j.stops }];
+    } catch (e) {
+      if (!j.stops.length || searchUntil - Date.now() <= 0) throw e;
+      // The place on the way can't be reached by car: the section itself is still worth driving.
+      return [{ source: 'scenic_model', path: whole(await search([j.points[0], j.points[j.points.length - 1]])), stops: [] }];
+    }
   });
   const candidates: Candidate[] = [{ source: 'fastest', path: fastest, stops: [] }];
   for (const r of results) if (r.status === 'fulfilled') candidates.push(...r.value); else log('candidate failed', r.reason);
@@ -441,7 +496,7 @@ export async function planRoutes(req: PlanRequest, p: Providers, opts: PlanOptio
   // The start and finish towns by name too ("Siena, Tuscany" -> "siena"), wherever OSM puts their node.
   const endNames = [req.origin.label, req.destination.label].flatMap((l) => (l ? [l.split(',')[0].trim().toLowerCase()] : []));
   if (best && best.source === 'fastest' && best.path.km > 0 && (best.path.motorwayKm ?? 0) / best.path.km > 0.5)
-    warnings.push('No quieter road fits your time, so the fastest road leads. Allow more time or try "Most beautiful".');
+    warnings.push(`No quieter road fits your time, so the fastest road leads.${req.extraMinutes != null ? ' Allow more time.' : req.style !== 'most_beautiful' ? ' Try "Most beautiful".' : ''}`);
   // The fastest road is the baseline: each route's detours from it.
   const routes: RouteOption[] = ranked.map((r, i) => {
     const highlights = r.scored.highlights.filter((h) => !endNames.includes(h.name.toLowerCase()));

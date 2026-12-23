@@ -106,6 +106,35 @@ export function pointAtKm(line: LatLon[], km: number, cum = cumulativeKm(line)):
   return { point: { lat: a.lat + (b.lat - a.lat) * t, lon: a.lon + (b.lon - a.lon) * t }, heading: bearing(a, b) };
 }
 
+/**
+ * Index of points in square cells, for "what is within reachKm of here" without comparing everything with
+ * everything (a long corridor holds 70,000 scenic places and 5,000 line points).
+ */
+export class NearGrid {
+  private cells = new Map<number, number[]>();
+  private dLat: number;
+  private dLon: number;
+  /** `maxLat`: the largest absolute latitude in use; longitude cells are widest in km at the equator side. */
+  constructor(reachKm: number, maxLat: number) {
+    this.dLat = reachKm / 111;
+    this.dLon = reachKm / (111 * Math.cos(rad(Math.min(85, maxLat))));
+  }
+  private key(y: number, x: number) { return y * 4194304 + x; }
+  add(p: LatLon, index: number): void {
+    const k = this.key(Math.floor(p.lat / this.dLat), Math.floor(p.lon / this.dLon));
+    const cell = this.cells.get(k);
+    if (cell) cell.push(index); else this.cells.set(k, [index]);
+  }
+  /** Calls `visit` for every point that could be within reach (and some just outside it), in no fixed order. */
+  each(p: LatLon, visit: (index: number) => void): void {
+    const y = Math.floor(p.lat / this.dLat), x = Math.floor(p.lon / this.dLon);
+    for (let i = y - 1; i <= y + 1; i++) for (let j = x - 1; j <= x + 1; j++) for (const k of this.cells.get(this.key(i, j)) ?? []) visit(k);
+  }
+}
+
+/** Largest absolute latitude among the points, with room for a neighbour just past it. */
+export const maxAbsLat = (points: LatLon[]) => points.reduce((m, p) => Math.max(m, Math.abs(p.lat)), 0) + 0.1;
+
 /** Ray-casting point-in-polygon on a single ring ([lon, lat] pairs, GeoJSON order). */
 export function pointInRing(p: LatLon, ring: number[][]): boolean {
   let inside = false;

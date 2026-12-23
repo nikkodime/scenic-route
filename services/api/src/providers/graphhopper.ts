@@ -76,6 +76,52 @@ interface GhPath {
   instructions?: { text: string; distance: number; sign: number; interval: [number, number]; street_name?: string }[];
 }
 
+const cumKm = (pts: GhPath['points']['coordinates']) => {
+  const cum = [0];
+  for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + distKm({ lat: pts[i - 1][1], lon: pts[i - 1][0] }, { lat: pts[i][1], lon: pts[i][0] }));
+  return cum;
+};
+
+/** The same path with a point exactly at this km mark (a straight road can go for km without one), and its index. */
+function withPointAt(path: GhPath, km: number): { path: GhPath; at: number } {
+  const pts = path.points.coordinates, cum = cumKm(pts);
+  if (km <= 0) return { path, at: 0 };
+  if (km >= cum[cum.length - 1]) return { path, at: pts.length - 1 };
+  const i = cum.findIndex((c) => c >= km);
+  if (cum[i] - km < 0.001) return { path, at: i };
+  const t = (km - cum[i - 1]) / (cum[i] - cum[i - 1]);
+  const point: [number, number] = [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t];
+  const move = (k: number) => (k >= i ? k + 1 : k);
+  // Time is a total per interval, so intervals keep their value and simply contain one more point.
+  const details = Object.fromEntries(Object.entries(path.details ?? {}).map(([k, list]) => [k, list.map(([a, b, v]): Interval => [move(a), move(b), v])]));
+  const instructions = path.instructions?.map((ins) => ({ ...ins, interval: ins.interval.map(move) as [number, number] }));
+  return { at: i, path: { ...path, points: { coordinates: [...pts.slice(0, i), point, ...pts.slice(i)] }, details, instructions } };
+}
+
+/** The part of a path between two km marks, with its own details and instructions. */
+export function sliceGhPath(whole: GhPath, fromKm: number, toKm: number): GhPath {
+  const start = withPointAt(whole, fromKm);
+  const { path, at: b } = withPointAt(start.path, toKm);
+  const a = start.at;
+  const pts = path.points.coordinates, cum = cumKm(pts);
+  const clip = (list: Interval[]) => list.filter(([s, e]) => e > a && s < b).map(([s, e, v]): Interval => [Math.max(s, a) - a, Math.min(e, b) - a, v]);
+  const part = (s: number, e: number, whole: number) => whole * ((cum[Math.min(e, b)] - cum[Math.max(s, a)]) / (cum[e] - cum[s] || 1));
+  const details = Object.fromEntries(Object.entries(path.details ?? {}).map(([k, list]) => [k, clip(list)]));
+  // The time detail is in ms per interval; without it, share the time out by distance.
+  const time = path.details?.time
+    ? path.details.time.reduce((t, [s, e, ms]) => (e > a && s < b ? t + part(s, e, Number(ms)) : t), 0)
+    : path.time * ((cum[b] - cum[a]) / (cum[cum.length - 1] || 1));
+  const instructions = (path.instructions ?? []).flatMap((ins) => {
+    const [s, e] = ins.interval;
+    if (s === e) return s > a && s <= b ? [{ ...ins, interval: [s - a, s - a] as [number, number] }] : [];
+    if (e <= a || s >= b) return [];
+    const clipped = { ...ins, distance: part(s, e, ins.distance), interval: [Math.max(s, a) - a, Math.min(e, b) - a] as [number, number] };
+    // Already past the turn itself: just carry on along that road.
+    return [s < a ? { ...clipped, sign: 0, text: ins.street_name ? `Continue onto ${ins.street_name}` : 'Continue' } : clipped];
+  });
+  return { distance: path.distance * ((cum[b] - cum[a]) / (cum[cum.length - 1] || 1)), time, points: { coordinates: pts.slice(a, b + 1) }, details, instructions };
+}
+
 /** Turn a GraphHopper path into our route shape, summing km per detail value. */
 export function parseGhPath(path: GhPath): RoutedPath {
   const line: LatLon[] = path.points.coordinates.map(([lon, lat]) => ({ lat, lon }));
@@ -131,7 +177,9 @@ export function parseGhPath(path: GhPath): RoutedPath {
     return step;
   });
 
-  return { line, km: path.distance / 1000, minutes: path.time / 60000, motorwayKm, unpavedKm, ...(unpavedAtKm != null ? { unpavedAtKm } : {}), tollKm, ferryKm, urbanKm, motorwayKmByCountry, ...(steps.length ? { steps } : {}) };
+  const slice = (fromKm: number, toKm: number) => parseGhPath(sliceGhPath(path, fromKm, toKm));
+
+  return { slice, line, km: path.distance / 1000, minutes: path.time / 60000, motorwayKm, unpavedKm, ...(unpavedAtKm != null ? { unpavedAtKm } : {}), tollKm, ferryKm, urbanKm, motorwayKmByCountry, ...(steps.length ? { steps } : {}) };
 }
 
 export class GraphHopperRouter implements Router {
@@ -156,7 +204,7 @@ export class GraphHopperRouter implements Router {
       instructions: true,
       locale: 'en',
       calc_points: true,
-      details: ['road_class', 'surface', 'toll', 'country', 'road_environment', 'urban_density', 'max_speed'],
+      details: ['road_class', 'surface', 'toll', 'country', 'road_environment', 'urban_density', 'max_speed', 'time'],
       custom_model: cm,
       'ch.disable': true,
       // Give up on the server too: a search we stopped waiting for would keep a CPU busy.
