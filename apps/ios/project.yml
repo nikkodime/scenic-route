@@ -27,6 +27,8 @@ targets:
       properties:
         CFBundleDisplayName: Panoramica
         UILaunchScreen: {}
+        # Only Apple's HTTPS and Keychain are used. Revisit if a crypto library is added.
+        ITSAppUsesNonExemptEncryption: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSLocationWhenInUseUsageDescription: Panoramica uses your location as the start of your drive.
         LSApplicationQueriesSchemes: [comgooglemaps]

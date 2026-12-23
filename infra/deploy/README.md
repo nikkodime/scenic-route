@@ -9,10 +9,12 @@ One `docker compose` project with four parts:
 | `postgres` | Saved trips and ratings | about 100 MB |
 | `tunnel` (optional) | Cloudflare Tunnel: a free HTTPS address for the phone, with no router changes | about 30 MB |
 
-Two places it can run while we test:
+Places it can run:
+
+* **A Hetzner Cloud server** with 8 GB of RAM (CAX21 or CX33, about €13 a month with VAT, Dec 2026).
 
 * **The Synology NAS** (NikkoNas), if its model can run Container Manager and it has at least 4 GB of RAM for Italy (2 GB will only do central Italy).
-* **An Oracle Cloud "Always Free" VM** (Ampere A1: 4 CPUs, 24 GB RAM, 200 GB disk, free indefinitely). This is big enough for all of Italy, and probably the rest of Europe later.
+* **An Oracle Cloud "Always Free" VM** (Ampere A1: 2 CPUs, 12 GB RAM, 200 GB disk since 2026). Big enough for all of Italy. Oracle may reclaim idle free servers.
 
 The import is the step that needs a lot of memory: about 12 GB for Italy. Do it on the Mac, then copy the result.
 The server only *serves* the finished graph.
@@ -45,18 +47,18 @@ The scenic places (`infra/data/features/*.json`) are in git and go into the API 
    - Then Build.
 5. Check from the Mac: `curl http://192.168.1.4:8787/healthz` should answer `"router":"graphhopper"`.
 
-## 2b. On Oracle Cloud Always Free
+## 2b. On a rented server (steps shown for Oracle; Hetzner is the same from step 3)
 
 1. Create the account at cloud.oracle.com. It asks for a card for identity checks, and the Always Free resources are not charged.
 2. Create a VM instance with the following settings:
-   - Shape: Ampere A1 (VM.Standard.A1.Flex), 4 OCPUs, 24 GB
+   - Shape: Ampere A1 (VM.Standard.A1.Flex), 2 OCPUs, 12 GB
    - Image: Ubuntu 24.04
    - Add your SSH key.
 3. On the VM:
 
    ```sh
    sudo apt-get update && sudo apt-get install -y docker.io docker-compose-v2 git
-   git clone -b claude/project-thread-cnuw77 https://github.com/nikkodime/scenic-route.git
+   git clone https://github.com/nikkodime/scenic-route.git
    ```
 
 4. Copy the prepared data from the Mac:
@@ -65,14 +67,14 @@ The scenic places (`infra/data/features/*.json`) are in git and go into the API 
    rsync -a infra/deploy/data/ ubuntu@<vm-ip>:scenic-route/infra/deploy/data/
    ```
 
-5. Create `.env` as in 2a step 3. With 24 GB you can set `GH_XMX=8g`.
+5. Create `.env` as in 2a step 3. Also set `API_BIND=127.0.0.1` and `SITE_ADDRESS` (`api.<domain>`, or `<server-ip>.sslip.io` without a domain), and open ports 80 and 443 in the provider's firewall.
 6. Start it:
 
    ```sh
-   cd scenic-route/infra/deploy && sudo docker compose up -d --build
+   cd scenic-route/infra/deploy && sudo docker compose --profile https up -d --build
    ```
 
-## 3. A web address for the phone (Cloudflare Tunnel, free)
+## 3. A web address from home (Cloudflare Tunnel, free; not needed with `--profile https`)
 
 1. Open dash.cloudflare.com and go to **Zero Trust → Networks → Tunnels → Create tunnel** (cloudflared).
 2. Copy the token into `.env` as `TUNNEL_TOKEN`.

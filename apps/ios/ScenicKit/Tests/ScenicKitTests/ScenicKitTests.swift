@@ -168,3 +168,25 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(pending, 1)
     }
 }
+
+final class ServerAddressTests: XCTestCase {
+    let builtIn = "https://api.example.com"
+
+    func testUsesTheBuiltInAddressUnlessAWorkingOverrideIsSet() {
+        XCTAssertEqual(ServerAddress.resolve(override: nil, builtIn: builtIn)?.absoluteString, builtIn)
+        XCTAssertEqual(ServerAddress.resolve(override: "  ", builtIn: builtIn)?.absoluteString, builtIn)
+        XCTAssertEqual(ServerAddress.resolve(override: "not a server", builtIn: builtIn)?.absoluteString, builtIn)
+        XCTAssertEqual(ServerAddress.resolve(override: " http://192.168.1.10:8787 ", builtIn: builtIn)?.absoluteString, "http://192.168.1.10:8787")
+    }
+
+    func testIgnoresOldQuickTunnelLinks() {
+        XCTAssertEqual(ServerAddress.resolve(override: "https://some-old-words.trycloudflare.com", builtIn: builtIn)?.absoluteString, builtIn)
+    }
+
+    func testTellsNoSignalApartFromAServerThatDoesNotAnswer() {
+        XCTAssertEqual(APIError(URLError(.notConnectedToInternet)), .offline)
+        XCTAssertEqual(APIError(URLError(.cannotConnectToHost)), .unreachable)
+        XCTAssertEqual(APIError(URLError(.timedOut)), .unreachable)
+        XCTAssertNil(APIError(URLError(.cancelled)))
+    }
+}

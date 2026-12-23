@@ -1,5 +1,5 @@
-# Panoramica on one small server: a Synology NAS (Container Manager) or an Oracle Cloud
-# "Always Free" VM. See README.md in this folder.
+# Panoramica on one small server: a Synology NAS (Container Manager) or a rented
+# server (Hetzner, or an Oracle Cloud "Always Free" VM). See README.md in this folder.
 #
 # Everything heavy is prepared once on a bigger machine and copied into ./data:
 #   data/graph/       GraphHopper graph (import on a Mac with 12+ GB RAM, then copy)
@@ -55,7 +55,8 @@ services:
     volumes:
       - ./data/dem:/dem:ro
     # Reachable on the home network for testing (http://<server>:8787); the tunnel serves HTTPS.
-    ports: ['${API_PORT:-8787}:8787']
+    # On a rented server set API_BIND=127.0.0.1, because Docker's published ports bypass the firewall.
+    ports: ['${API_BIND:-0.0.0.0}:${API_PORT:-8787}:8787']
 
   # Free HTTPS address for the phone, no router changes: Cloudflare Tunnel.
   # Create the tunnel in the Cloudflare dashboard (Zero Trust → Networks → Tunnels),
@@ -69,4 +70,14 @@ services:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
     profiles: [tunnel]
 
-volumes: { pgdata: {}, ghapp: {} }
+  # HTTPS on a server with its own public IP (Hetzner, Oracle). Caddy gets and renews the certificate.
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [api]
+    command: caddy reverse-proxy --from ${SITE_ADDRESS:-localhost} --to api:8787
+    ports: ['80:80', '443:443']
+    volumes: [caddy:/data]
+    profiles: [https]
+
+volumes: { pgdata: {}, ghapp: {}, caddy: {} }
