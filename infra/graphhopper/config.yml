@@ -28,6 +28,8 @@ graphhopper:
   prepare.min_network_size: 200
 
   routing.max_visited_nodes: 3000000
+  # Stop searches nobody waits for any more (the API gives up after 14 s and sends the same limit).
+  routing.timeout_ms: 14000
   routing.non_ch.max_waypoint_distance: 1000000
   import.osm.ignored_highways: footway,cycleway,path,pedestrian,steps,bridleway,construction,proposed,platform
   graph.dataaccess.default_type: RAM_STORE

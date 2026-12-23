@@ -60,11 +60,10 @@ final class AppModel {
     let location = LocationProvider()
 
     init() {
-        // Settings → Panoramica → Server overrides the built-in address (testing: the tunnel link can change).
-        let override = UserDefaults.standard.string(forKey: "apiBaseURL")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Settings → Panoramica → Server overrides the built-in address (testing only).
         let builtIn = Bundle.main.object(forInfoDictionaryKey: "ScenicAPIBaseURL") as? String ?? "http://localhost:8787"
-        let base = override.flatMap { URL(string: $0)?.scheme?.hasPrefix("http") == true ? $0 : nil } ?? builtIn
-        api = APIClient(baseURL: URL(string: base) ?? URL(string: builtIn)!, tokens: KeychainTokenStore())
+        let server = ServerAddress.resolve(override: UserDefaults.standard.string(forKey: "apiBaseURL"), builtIn: builtIn)
+        api = APIClient(baseURL: server ?? URL(string: "http://localhost:8787")!, tokens: KeychainTokenStore())
         store = TripStore(fileURL: TripStore.defaultURL())
         if ProcessInfo.processInfo.arguments.contains("-uiTestPlaces") {
             origin = Place(lat: 43.3188, lon: 11.3308, label: "Siena")
@@ -210,6 +209,8 @@ final class AppModel {
             syncStatus = changed > 0 ? "Updated \(changed) trip\(changed == 1 ? "" : "s")" : nil
         } catch APIError.offline {
             syncStatus = "Offline. Changes will sync later."
+        } catch APIError.unreachable {
+            syncStatus = "Can't reach Panoramica. Changes will sync later."
         } catch {
             syncStatus = nil
         }

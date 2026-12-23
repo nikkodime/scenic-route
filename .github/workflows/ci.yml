@@ -42,7 +42,7 @@ jobs:
       - run: npm ci
       - name: Start GraphHopper on the synthetic test network
         run: |
-          curl -sSfL -o gh.jar https://repo1.maven.org/maven2/com/graphhopper/graphhopper-web/11.0/graphhopper-web-11.0.jar
+          curl -sSfL --retry 6 --retry-delay 15 -o gh.jar https://repo1.maven.org/maven2/com/graphhopper/graphhopper-web/11.0/graphhopper-web-11.0.jar
           python3 infra/graphhopper/test/make-tiny-osm.py
           java -Xmx1g \
             -Ddw.graphhopper.datareader.file=infra/graphhopper/test/tiny-tuscany.osm \

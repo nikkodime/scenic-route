@@ -3,14 +3,43 @@ import Foundation
 public enum APIError: Error, LocalizedError, Equatable {
     case http(Int, String)
     case invalidResponse
+    /// The phone has no connection.
     case offline
+    /// The phone may be online, but the Panoramica server did not answer.
+    case unreachable
 
     public var errorDescription: String? {
         switch self {
         case .http(_, let message): return message
         case .invalidResponse: return "The server sent something unexpected."
         case .offline: return "You're offline. Saved trips still work."
+        case .unreachable: return "Can't reach Panoramica right now. Please try again in a moment."
         }
+    }
+}
+
+extension APIError {
+    /// Nil for failures that are not about the connection, such as a cancelled request.
+    init?(_ error: URLError) {
+        switch error.code {
+        case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff: self = .offline
+        case .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .timedOut, .secureConnectionFailed: self = .unreachable
+        default: return nil
+        }
+    }
+}
+
+/// Which server the app talks to.
+public enum ServerAddress {
+    /// `override` is Settings → Panoramica → Server. Cloudflare quick-tunnel links change on every
+    /// restart, so one saved during earlier testing is dead: it is ignored in favour of the built-in address.
+    public static func resolve(override: String?, builtIn: String) -> URL? {
+        let typed = override?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let url = URL(string: typed), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+           let host = url.host()?.lowercased(), !host.hasSuffix(".trycloudflare.com") {
+            return url
+        }
+        return URL(string: builtIn)
     }
 }
 
@@ -27,8 +56,8 @@ public struct URLSessionTransport: HTTPTransport {
             let (data, resp) = try await session.data(for: request)
             guard let http = resp as? HTTPURLResponse else { throw APIError.invalidResponse }
             return (data, http)
-        } catch let e as URLError where [.notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .timedOut].contains(e.code) {
-            throw APIError.offline
+        } catch let e as URLError {
+            throw APIError(e) ?? e
         }
     }
 }

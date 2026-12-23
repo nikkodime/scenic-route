@@ -13,8 +13,9 @@ xcodegen                              # writes ScenicRoute.xcodeproj from projec
 open ScenicRoute.xcodeproj
 ```
 
-The app talks to `SCENIC_API_BASE_URL` (build setting, default
-`http://localhost:8787`, which the simulator reaches on your Mac). Start the API
+The app talks to `SCENIC_API_BASE_URL` (build setting). Debug builds use
+`http://localhost:8787`, which the simulator reaches on your Mac; Release builds
+(TestFlight, App Store) use the public server set in `project.yml`. Start the API
 with `npm run dev:api` at the repository root. A UI test drives Siena → Pienza:
 
 ```sh

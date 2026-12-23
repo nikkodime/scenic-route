@@ -1,7 +1,8 @@
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { customModel, parseGhPath, GraphHopperRouter } from '../src/providers/graphhopper.ts';
+import { distKm } from '@scenic/core';
+import { customModel, parseGhPath, sliceGhPath, GraphHopperRouter } from '../src/providers/graphhopper.ts';
 import { parseOsrmRoute } from '../src/providers/osrm.ts';
 import { parseMetNo, parseOpenMeteo, MetNoWeather } from '../src/providers/weather.ts';
 import { parsePhoton } from '../src/providers/geocode.ts';
@@ -353,4 +354,32 @@ test('stops: OSM tags to stop kinds, viewpoints need a pull-off, FileStops answe
   const fs = new FileStops([{ region: 't', bbox: [42, 10, 44, 12], fetchedAt: '', attribution: '', stops: [...views, { ...views[0] }] }]);
   assert.equal(fs.count, 2);
   assert.deepEqual((await fs.stops([42.95, 10.9, 43.05, 11.1])).map((v) => v.id), ['a']);
+});
+
+test('a GraphHopper path can be cut: km, time, details and turns stay right', () => {
+  const coordinates = Array.from({ length: 11 }, (_, i): [number, number] => [11 + i * 0.01, 43]);
+  const step = 0.8132; // km per 0.01 degree of longitude at 43 N
+  const whole = {
+    distance: 10 * step * 1000, time: 600000, points: { coordinates },
+    details: { road_class: [[0, 6, 'motorway'], [6, 10, 'secondary']] as [number, number, string][], time: [[0, 6, 240000], [6, 10, 360000]] as [number, number, number][] },
+    instructions: [
+      { text: 'Continue onto A1', street_name: 'A1', distance: 6 * step * 1000, sign: 0, interval: [0, 6] as [number, number] },
+      { text: 'Turn right onto SP1', street_name: 'SP1', distance: 4 * step * 1000, sign: 2, interval: [6, 10] as [number, number] },
+      { text: 'Arrive at destination', distance: 0, sign: 4, interval: [10, 10] as [number, number] },
+    ],
+  };
+  const a = parseGhPath(sliceGhPath(whole, 0, 3 * step)), b = parseGhPath(sliceGhPath(whole, 3 * step, 8 * step)), c = parseGhPath(whole).slice!(8 * step, Infinity);
+  assert.ok(Math.abs(a.km + b.km + c.km - 10 * step) < 0.01);
+  assert.ok(Math.abs(a.minutes - 2) < 0.01 && Math.abs(b.minutes - 5) < 0.01 && Math.abs(c.minutes - 3) < 0.01, JSON.stringify([a.minutes, b.minutes, c.minutes]));
+  assert.ok(Math.abs(b.motorwayKm! - 3 * step) < 0.05);
+  assert.deepEqual(a.line.at(-1), b.line[0]);
+  assert.deepEqual(b.steps!.map((s) => s.text), ['Continue onto A1', 'Turn right onto SP1']);
+  assert.ok(Math.abs(b.steps![1].atKm - 3 * step) < 0.05);
+  assert.deepEqual(c.steps!.map((s) => s.sign), [0, 4]);
+
+  // A straight motorway has only its two ends: the cut still lands exactly where asked.
+  const straight = parseGhPath({ distance: 10 * step * 1000, time: 600000, points: { coordinates: [coordinates[0], coordinates[10]] }, details: { road_class: [[0, 1, 'motorway']], time: [[0, 1, 600000]] } });
+  const mid = straight.slice!(2 * step, 7 * step);
+  assert.ok(Math.abs(mid.km - 5 * step) < 0.01 && Math.abs(mid.minutes - 5) < 0.01 && Math.abs(mid.motorwayKm! - 5 * step) < 0.01);
+  assert.ok(distKm(mid.line[0], { lat: 43, lon: 11.02 }) < 0.01 && distKm(mid.line.at(-1)!, { lat: 43, lon: 11.07 }) < 0.01);
 });

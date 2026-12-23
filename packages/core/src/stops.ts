@@ -2,7 +2,7 @@
 // an agriturismo for lunch or a winery. Chosen per route from places near the line, so every
 // suggestion is a short step off the road you are already driving.
 
-import { cumulativeKm, distKm, paddedBBox, resample, type BBox, type LatLon } from './geo.ts';
+import { cumulativeKm, distKm, maxAbsLat, NearGrid, paddedBBox, resample, type BBox, type LatLon } from './geo.ts';
 
 export const STOP_KINDS = ['viewpoint', 'cafe', 'agriturismo', 'winery'] as const;
 export type StopKind = (typeof STOP_KINDS)[number];
@@ -60,17 +60,18 @@ export function placesAlong(line: LatLon[], places: StopPlace[]): Near[] {
   const pts = resample(line, 0.2);
   const cum = cumulativeKm(pts);
   const box = paddedBBox(pts, 1.6);
+  const grid = new NearGrid(Math.max(...Object.values(STOP_REACH_KM)), maxAbsLat(pts));
+  pts.forEach((p, i) => grid.add(p, i));
   const out: Near[] = [];
   for (const p of places) {
     if (p.lat < box[0] || p.lat > box[2] || p.lon < box[1] || p.lon > box[3]) continue;
     const reach = STOP_REACH_KM[p.kind];
-    let best = Infinity, at = 0;
-    for (let i = 0; i < pts.length; i++) {
-      // Cheap reject before the haversine: 0.01° lat ≈ 1.1 km.
-      if (Math.abs(pts[i].lat - p.lat) > 0.02) continue;
+    let best = Infinity, idx = 0;
+    grid.each(p, (i) => {
       const d = distKm(pts[i], p);
-      if (d < best) { best = d; at = cum[i]; }
-    }
+      if (d < best || (d === best && i < idx)) { best = d; idx = i; }
+    });
+    const at = cum[idx];
     if (best <= reach) out.push({ ...p, atKm: at, offKm: best });
   }
   return out;

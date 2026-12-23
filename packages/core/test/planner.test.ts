@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planRoutes, PlanRequestSchema, decodePolyline, distKm, PlanResponseSchema, PlanError } from '../src/index.ts';
+import { planRoutes, PlanRequestSchema, decodePolyline, distKm, PlanResponseSchema, PlanError, clusterSpots, featuresAlong, resample, cumulativeKm, type LatLon, type RoutedPath, type RouteOptions } from '../src/index.ts';
 import { SIENA, PIENZA, fakeProviders, FakeRouter, squareZone, SAN_QUIRICO } from './fixtures.ts';
 
 const DEST = { lat: 42.95, lon: 11.85, label: 'Monte Amiata side' };
@@ -253,4 +253,97 @@ test('explore puts the places you love first; famous places outweigh hamlets', a
   assert.equal(destinationCandidates(SIENA, feats, 80, 10, new Set(['water']))[0].label, 'Lago Trasimeno');
   assert.equal(destinationCandidates(SIENA, feats, 80, 10, new Set(['water']))[0].lat, 43.12, 'drives to the town on the shore');
   assert.ok(featureWeight('village', { place: 'village', wikipedia: 'it:Fiesole' }) > featureWeight('village', { place: 'hamlet' }) * 3);
+});
+
+const FLORENCE = { lat: 43.7696, lon: 11.2558, label: 'Florence' };
+const ROME = { lat: 41.9028, lon: 12.4964, label: 'Rome' };
+/** Scenic places spread along Florence to Rome, a little off the line. */
+const alongTheWay = [0.2, 0.35, 0.5, 0.65, 0.8].map((t, i) => ({
+  id: `n/${i}`, type: 'hilltop_village' as const, weight: 3, name: `Village ${i}`,
+  lat: FLORENCE.lat + (ROME.lat - FLORENCE.lat) * t + 0.03, lon: FLORENCE.lon + (ROME.lon - FLORENCE.lon) * t + 0.03,
+}));
+
+test('long trips are searched in short hops first, and never with alternatives', async () => {
+  const router = new FakeRouter();
+  let alternatives = 0;
+  Object.assign(router, { alternatives: async () => { alternatives++; return []; } });
+  const res = await planRoutes(PlanRequestSchema.parse({ origin: FLORENCE, destination: ROME, departAt: '2026-06-01T07:00:00Z' }), fakeProviders({ router, features: { features: async () => alongTheWay } }));
+  assert.equal(alternatives, 0);
+  const longest = router.calls.filter((c) => c.opts.profile === 'scenic').map((c) => Math.max(...c.points.slice(1).map((b, i) => distKm(c.points[i], b))));
+  assert.ok(longest.length >= 3);
+  assert.ok(longest[0] < 0.55 * distKm(FLORENCE, ROME), `first search has a ${Math.round(longest[0])} km hop`);
+  assert.deepEqual(longest, [...longest].sort((a, b) => a - b));
+  assert.ok(res.routes.some((r) => r.source !== 'fastest'));
+});
+
+test('a plan answers with what it has when the search time runs out', async () => {
+  const router = new FakeRouter();
+  const quick = router.route.bind(router);
+  let scenic = 0;
+  router.route = async (points, opts) => {
+    if (opts.profile === 'scenic' && scenic++ > 0) await new Promise((r) => setTimeout(r, 1500));
+    return quick(points, opts);
+  };
+  const began = Date.now();
+  const res = await planRoutes(req(), fakeProviders({ router }), { searchMs: 100 });
+  assert.ok(Date.now() - began < 1000, 'did not wait for the slow searches');
+  assert.ok(res.routes.some((r) => r.source === 'scenic_model'), 'the search that finished in time is used');
+});
+
+/** A router that can cut its paths, like GraphHopper: motorway when fastest, country road when scenic. */
+class SlicingRouter extends FakeRouter {
+  async route(points: LatLon[], opts: RouteOptions): Promise<RoutedPath> {
+    const p = await super.route(points, opts);
+    const cum = cumulativeKm(p.line), total = cum[cum.length - 1];
+    const slice = (from: number, to: number): RoutedPath => {
+      const at = cum.map((_, i) => i).filter((i) => cum[i] >= from - 1e-6 && cum[i] <= to + 1e-6);
+      const share = (cum[at[at.length - 1]] - cum[at[0]]) / total;
+      return { line: at.map((i) => p.line[i]), km: p.km * share, minutes: p.minutes * share, motorwayKm: (p.motorwayKm ?? 0) * share };
+    };
+    return { ...p, slice };
+  }
+}
+
+test('a long trip keeps to the fast road and leaves it for one scenic stretch that fits the time', async () => {
+  const router = new SlicingRouter();
+  const res = await planRoutes(PlanRequestSchema.parse({ origin: FLORENCE, destination: ROME, departAt: '2026-06-01T07:00:00Z' }), fakeProviders({ router, features: { features: async () => alongTheWay } }));
+  PlanResponseSchema.parse(res);
+  const scenic = res.routes.filter((r) => r.source !== 'fastest');
+  assert.ok(scenic.length >= 1, 'something other than the fastest road is offered');
+  for (const r of scenic) {
+    assert.ok(r.extraMinutes > 0 && r.extraMinutes <= res.budgetMinutes! * 1.1 + 1);
+    const line = decodePolyline(r.polyline);
+    assert.ok(distKm(line[0], FLORENCE) < 0.1 && distKm(line[line.length - 1], ROME) < 0.1, 'still goes all the way');
+    for (let i = 1; i < line.length; i++) assert.ok(distKm(line[i - 1], line[i]) < 1, 'the pieces meet');
+  }
+  // Only the stretch is searched, never the whole way.
+  for (const c of router.calls.filter((x) => x.opts.profile === 'scenic')) assert.ok(distKm(c.points[0], c.points[c.points.length - 1]) < 0.5 * distKm(FLORENCE, ROME));
+});
+
+test('a scenic stretch never skips a stop, and is tried without the place on it when that cannot be reached', async () => {
+  const stop = { lat: (FLORENCE.lat + ROME.lat) / 2, lon: (FLORENCE.lon + ROME.lon) / 2, label: 'Lunch' };
+  const plan = (router: FakeRouter) => planRoutes(PlanRequestSchema.parse({ origin: FLORENCE, destination: ROME, stops: [stop], departAt: '2026-06-01T07:00:00Z' }), fakeProviders({ router, features: { features: async () => alongTheWay } }));
+  const res = await plan(new SlicingRouter());
+  const scenic = res.routes.filter((r) => r.source !== 'fastest');
+  assert.ok(scenic.length >= 1);
+  for (const r of scenic) assert.ok(decodePolyline(r.polyline).some((p) => distKm(p, stop) < 1), 'passes the stop');
+
+  const router = new SlicingRouter();
+  const ok = router.route.bind(router);
+  const failed: LatLon[] = [];
+  router.route = async (points, opts) => {
+    if (opts.profile === 'scenic' && points.length > 2) { failed.push(points[0]); throw new Error('Cannot find point 1'); }
+    return ok(points, opts);
+  };
+  await plan(router);
+  assert.ok(failed.length >= 1);
+  for (const from of failed) assert.ok(router.calls.some((c) => c.opts.profile === 'scenic' && c.points.length === 2 && distKm(c.points[0], from) < 0.01));
+});
+
+test('grouping and scoring stay quick with a country full of scenic places', () => {
+  const many = Array.from({ length: 60000 }, (_, i) => ({ id: `n/${i}`, type: 'village' as const, weight: 1 + (i % 5), name: '', lat: 43 + ((i * 7919) % 20000) / 10000, lon: 9 + ((i * 104729) % 25000) / 10000 }));
+  const began = Date.now();
+  assert.ok(clusterSpots(many).length > 100);
+  assert.ok(featuresAlong(resample([{ lat: 43, lon: 9 }, { lat: 45, lon: 11.5 }], 0.05), many).length > 0);
+  assert.ok(Date.now() - began < 3000, `took ${Date.now() - began} ms`);
 });
