@@ -254,3 +254,38 @@ test('explore puts the places you love first; famous places outweigh hamlets', a
   assert.equal(destinationCandidates(SIENA, feats, 80, 10, new Set(['water']))[0].lat, 43.12, 'drives to the town on the shore');
   assert.ok(featureWeight('village', { place: 'village', wikipedia: 'it:Fiesole' }) > featureWeight('village', { place: 'hamlet' }) * 3);
 });
+
+const FLORENCE = { lat: 43.7696, lon: 11.2558, label: 'Florence' };
+const ROME = { lat: 41.9028, lon: 12.4964, label: 'Rome' };
+/** Scenic places spread along Florence to Rome, a little off the line. */
+const alongTheWay = [0.2, 0.35, 0.5, 0.65, 0.8].map((t, i) => ({
+  id: `n/${i}`, type: 'hilltop_village' as const, weight: 3, name: `Village ${i}`,
+  lat: FLORENCE.lat + (ROME.lat - FLORENCE.lat) * t + 0.03, lon: FLORENCE.lon + (ROME.lon - FLORENCE.lon) * t + 0.03,
+}));
+
+test('long trips are searched in short hops first, and never with alternatives', async () => {
+  const router = new FakeRouter();
+  let alternatives = 0;
+  Object.assign(router, { alternatives: async () => { alternatives++; return []; } });
+  const res = await planRoutes(PlanRequestSchema.parse({ origin: FLORENCE, destination: ROME, departAt: '2026-06-01T07:00:00Z' }), fakeProviders({ router, features: { features: async () => alongTheWay } }));
+  assert.equal(alternatives, 0);
+  const longest = router.calls.filter((c) => c.opts.profile === 'scenic').map((c) => Math.max(...c.points.slice(1).map((b, i) => distKm(c.points[i], b))));
+  assert.ok(longest.length >= 3);
+  assert.ok(longest[0] < 0.55 * distKm(FLORENCE, ROME), `first search has a ${Math.round(longest[0])} km hop`);
+  assert.deepEqual(longest, [...longest].sort((a, b) => a - b));
+  assert.ok(res.routes.some((r) => r.source !== 'fastest'));
+});
+
+test('a plan answers with what it has when the search time runs out', async () => {
+  const router = new FakeRouter();
+  const quick = router.route.bind(router);
+  let scenic = 0;
+  router.route = async (points, opts) => {
+    if (opts.profile === 'scenic' && scenic++ > 0) await new Promise((r) => setTimeout(r, 1500));
+    return quick(points, opts);
+  };
+  const began = Date.now();
+  const res = await planRoutes(req(), fakeProviders({ router }), { searchMs: 100 });
+  assert.ok(Date.now() - began < 1000, 'did not wait for the slow searches');
+  assert.ok(res.routes.some((r) => r.source === 'scenic_model'), 'the search that finished in time is used');
+});

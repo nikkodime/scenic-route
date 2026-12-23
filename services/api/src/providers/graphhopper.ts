@@ -24,6 +24,9 @@ export interface CustomModel {
 
 export const FASTEST_DISTANCE_INFLUENCE = 70;
 
+/** Longest one GraphHopper search may take. */
+export const SEARCH_TIMEOUT_MS = 14000;
+
 export function customModel(opts: RouteOptions): CustomModel {
   const priority: CustomModel['priority'] = [];
   const areas: unknown[] = [];
@@ -156,13 +159,15 @@ export class GraphHopperRouter implements Router {
       details: ['road_class', 'surface', 'toll', 'country', 'road_environment', 'urban_density', 'max_speed'],
       custom_model: cm,
       'ch.disable': true,
+      // Give up on the server too: a search we stopped waiting for would keep a CPU busy.
+      timeout_ms: SEARCH_TIMEOUT_MS,
       ...(alternatives ? { algorithm: 'alternative_route', 'alternative_route.max_paths': 3, 'alternative_route.max_weight_factor': 1.6, 'alternative_route.max_share_factor': 0.7, 'ch.disable': true } : {}),
     };
   }
 
   private async post(body: unknown): Promise<GhPath[]> {
     const json = await this.http.json<{ paths?: GhPath[]; message?: string }>(`${this.base}/route`, {
-      method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' }, timeoutMs: 15000, retries: 0,
+      method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' }, timeoutMs: SEARCH_TIMEOUT_MS + 1000, retries: 0,
     });
     if (!json.paths?.length) throw new Error(json.message || 'No route found');
     return json.paths;

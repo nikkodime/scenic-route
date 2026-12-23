@@ -18,6 +18,12 @@ import type { Interest, PlanRequest, PlanResponse, Preferences, RouteOption, Rou
 /** Longer than this as the crow flies is not one day's scenic drive (and usually a wrong start point). */
 export const MAX_DIRECT_KM = 900;
 
+/** Straight-line km from which a plan is searched in short hops instead of end to end. */
+export const LONG_KM = 150;
+
+/** The longest straight stretch between consecutive points: what decides how slow a search is. */
+const longestHopKm = (points: LatLon[]) => Math.max(0, ...points.slice(1).map((b, i) => distKm(points[i], b)));
+
 export interface StyleRules {
   /** Time budget: this share of the fastest drive, within min..max minutes. */
   share: number; min: number; max: number;
@@ -166,6 +172,11 @@ export interface PlanOptions {
   now?: Date;
   id?: () => string;
   concurrency?: number;
+  /**
+   * Time for the scenic searches, in ms. When it runs out the plan goes on with what has been found, so a
+   * long trip or a busy server still answers before the app gives up (45 s).
+   */
+  searchMs?: number;
   timeZone?: string;
   log?: (msg: string, extra?: unknown) => void;
   features?: PlanFeatures;
@@ -212,6 +223,16 @@ export class PlanError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+/** The scenic searches get this long by default; see PlanOptions.searchMs. */
+export const SEARCH_MS = 22000;
+
+/** Rejects when `ms` pass first. The work itself is not cancelled; its result is ignored. */
+function within<R>(work: Promise<R>, ms: number): Promise<R> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('out of search time')), ms); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
 async function pool<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
@@ -294,13 +315,15 @@ export async function planRoutes(req: PlanRequest, p: Providers, opts: PlanOptio
 
   // 3. Candidates.
   const jobs: { source: Candidate['source']; points: LatLon[]; stops: Spot[]; opts: RouteOptions; alt?: boolean }[] = [];
-  // Long drives: each scenic search over 150 km costs seconds, so try the strongest one and fewer detours.
-  const long = directKm > 150;
+  // Long drives: the cost of a scenic search grows with the square of its length. Searching end to end takes
+  // most of a minute on a small server, so go through scenic places that cut the trip into short hops, two
+  // searches at a time, and try one end-to-end search last.
+  const long = directKm > LONG_KM;
   const strengths = long ? [Math.max(...rules.strengths)] : rules.strengths;
   if (p.router.supportsScenic) {
     for (const strength of strengths) jobs.push({ source: 'scenic_model', points: required, stops: [], opts: { ...base, profile: 'scenic', strength } });
   }
-  if (p.router.alternatives) jobs.push({ source: 'alternative', points: required, stops: [], opts: { ...base, profile: p.router.supportsScenic ? 'scenic' : 'fastest', strength: 1 }, alt: true });
+  if (p.router.alternatives && !long) jobs.push({ source: 'alternative', points: required, stops: [], opts: { ...base, profile: p.router.supportsScenic ? 'scenic' : 'fastest', strength: 1 }, alt: true });
 
   // Spot detours per leg, with the time budget shared out by leg length.
   const legSets: Spot[][][] = [];
@@ -308,7 +331,11 @@ export async function planRoutes(req: PlanRequest, p: Providers, opts: PlanOptio
   const totalDirect = legLen.reduce((a, b) => a + b, 0) || 1;
   for (let i = 1; i < required.length; i++) {
     const share = budget * (legLen[i - 1] / totalDirect);
-    const sets = candidateWaypointSets(required[i - 1], required[i], spots, share, 8).slice(1);
+    const sets = candidateWaypointSets(required[i - 1], required[i], spots, share, long ? 40 : 8).slice(1);
+    if (long) {
+      const hop = new Map(sets.map((s) => [s, longestHopKm([required[i - 1], ...s, required[i]])]));
+      sets.sort((a, b) => hop.get(a)! - hop.get(b)!);
+    }
     // No scenic places known for this leg: still explore side roads so hills and bends can win.
     legSets.push(sets.length ? sets : detourProbes(required[i - 1], required[i], share));
   }
@@ -324,9 +351,14 @@ export async function planRoutes(req: PlanRequest, p: Providers, opts: PlanOptio
     if (stops.length) jobs.push({ source: 'via_spots', points, stops, opts: { ...base, profile: p.router.supportsScenic ? 'scenic' : 'fastest', strength: 1 } });
   }
 
-  const results = await pool(jobs, opts.concurrency ?? 4, async (j): Promise<Candidate[]> => {
-    if (j.alt) return (await p.router.alternatives!(j.points, j.opts)).map((path) => ({ source: j.source, path, stops: [] }));
-    return [{ source: j.source, path: await p.router.route(j.points, j.opts), stops: j.stops }];
+  if (long) jobs.sort((a, b) => longestHopKm(a.points) - longestHopKm(b.points));
+
+  const searchUntil = Date.now() + (opts.searchMs ?? SEARCH_MS);
+  const results = await pool(jobs, long ? Math.min(2, opts.concurrency ?? 2) : opts.concurrency ?? 4, async (j): Promise<Candidate[]> => {
+    const left = searchUntil - Date.now();
+    if (left <= 0) throw new Error('out of search time');
+    if (j.alt) return (await within(p.router.alternatives!(j.points, j.opts), left)).map((path) => ({ source: j.source, path, stops: [] }));
+    return [{ source: j.source, path: await within(p.router.route(j.points, j.opts), left), stops: j.stops }];
   });
   const candidates: Candidate[] = [{ source: 'fastest', path: fastest, stops: [] }];
   for (const r of results) if (r.status === 'fulfilled') candidates.push(...r.value); else log('candidate failed', r.reason);

@@ -6,7 +6,7 @@
 #   data/dem/         elevation tiles (node services/api/scripts/fetch-dem.ts ...)
 # The scenic places (infra/data/features/*.json) and ZTL zones ship inside the API image.
 #
-#   cp .env.example .env    # then fill in JWT_SECRET and TUNNEL_TOKEN
+#   cp .env.example .env    # then fill in JWT_SECRET (and TUNNEL_TOKEN for the tunnel)
 #   docker compose up -d --build
 services:
   graphhopper:
@@ -67,7 +67,8 @@ services:
     depends_on: [api]
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+      # Empty by default: compose checks this even when the tunnel profile is off.
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
     profiles: [tunnel]
 
   # HTTPS on a server with its own public IP (Hetzner, Oracle). Caddy gets and renews the certificate.

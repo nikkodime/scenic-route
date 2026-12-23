@@ -4,16 +4,16 @@ One `docker compose` project with four parts:
 
 | Service | What it does | Memory |
 |---|---|---|
-| `graphhopper` | Routing engine, serving a graph built in advance | about 2 GB for Italy (measured), 1 GB for central Italy |
+| `graphhopper` | Routing engine, serving a graph built in advance | 2 GB idle for Italy; give it 7 GB (`GH_XMX=7g`), because at 3 GB it ran out of memory on long trips (Dec 2026). 1 GB for central Italy |
 | `api` | The Panoramica API (plans, places, trips) | about 300 MB |
 | `postgres` | Saved trips and ratings | about 100 MB |
 | `tunnel` (optional) | Cloudflare Tunnel: a free HTTPS address for the phone, with no router changes | about 30 MB |
 
 Places it can run:
 
-* **A Hetzner Cloud server** with 8 GB of RAM (CAX21 or CX33, about €13 a month with VAT, Dec 2026).
+* **A Hetzner Cloud server** with 12 GB of RAM or more for all of Italy.
 
-* **The Synology NAS** (NikkoNas), if its model can run Container Manager and it has at least 4 GB of RAM for Italy (2 GB will only do central Italy).
+* **The Synology NAS** (NikkoNas), if its model can run Container Manager and it has at least 12 GB of RAM for Italy (2 GB will only do central Italy).
 * **An Oracle Cloud "Always Free" VM** (Ampere A1: 2 CPUs, 12 GB RAM, 200 GB disk since 2026). Big enough for all of Italy. Oracle may reclaim idle free servers.
 
 The import is the step that needs a lot of memory: about 12 GB for Italy. Do it on the Mac, then copy the result.
